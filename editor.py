@@ -1,66 +1,122 @@
+from __future__ import annotations
+
+import copy
 import io
-import random
+import math
+import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple
-import cairo
-from PIL import Image, ImageDraw, ImageFilter
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from annotations import (
-    Annotation,
-    ArrowAnnotation,
-    CounterAnnotation,
-    EllipseAnnotation,
-    FreehandAnnotation,
-    HighlightAnnotation,
-    LineAnnotation,
-    ObfuscateAnnotation,
-    RectAnnotation,
-    TextAnnotation,
-    pil_to_cairo_surface,
-)
-from destination import copy_bytes_to_clipboard, default_save_path
-from settings import APP_NAME, load_config
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from PIL import Image
+
+try:
+    from .annotations import (
+        Annotation,
+        ArrowAnnotation,
+        BoxAnnotation,
+        CounterAnnotation,
+        EllipseAnnotation,
+        FreehandAnnotation,
+        ImageAnnotation,
+        LineAnnotation,
+        PixelateAnnotation,
+        RectAnnotation,
+        TextAnnotation,
+        pil_to_cairo_surface,
+        render_composite,
+    )
+    from .settings import APP_NAME, get_save_path, load_config
+except ImportError:
+    from annotations import (
+        Annotation,
+        ArrowAnnotation,
+        BoxAnnotation,
+        CounterAnnotation,
+        EllipseAnnotation,
+        FreehandAnnotation,
+        ImageAnnotation,
+        LineAnnotation,
+        PixelateAnnotation,
+        RectAnnotation,
+        TextAnnotation,
+        pil_to_cairo_surface,
+        render_composite,
+    )
+    from settings import APP_NAME, get_save_path, load_config
+
 
 class EditorWindow(Adw.ApplicationWindow):
-    """Vector annotation editor for Elsa-Cute-PurpleShot."""
+    def __init__(
+        self,
+        application=None,
+        image: Optional[Image.Image] = None,
+        *,
+        app=None,
+        image_path=None,
+        **kwargs,
+    ) -> None:
+        super().__init__(application=application or app, **kwargs)
+        self.set_title(APP_NAME)
+        self.image_path = image_path
 
-    TOOLS = [
-        ("select", "Select / Move (Del to remove)", "edit-select-all-symbolic"),
-        ("freehand", "Freehand Pen", "document-edit-symbolic"),
-        ("arrow", "Arrow", "go-top-symbolic"),
-        ("rect", "Rectangle", "checkbox-symbolic"),
-        ("ellipse", "Ellipse", "radio-symbolic"),
-        ("line", "Line", "list-remove-symbolic"),
-        ("highlight", "Highlighter", "format-text-highlight-symbolic"),
-        ("text", "Text", "insert-text-symbolic"),
-        ("counter", "Step Counter", "format-ordered-list-symbolic"),
-        ("obfuscate", "Pixelate / Obfuscate", "view-conceal-symbolic"),
-        ("crop", "Crop Image", "edit-cut-symbolic"),
-    ]
-
-    def __init__(self, app: Adw.Application, image_path: str) -> None:
-        super().__init__(application=app, title=f"{APP_NAME} Editor")
-        self.base_image = Image.open(image_path).convert("RGBA")
-        self.base_surface = pil_to_cairo_surface(self.base_image)
+        if image is None and image_path is not None:
+            image = Image.open(image_path)
+        self.base_image: Image.Image = image.convert("RGBA")
+        self._base_surface: cairo.ImageSurface = pil_to_cairo_surface(self.base_image)
 
         self.annotations: List[Annotation] = []
-        self.redo_stack: List[Annotation] = []
-        self.active_annotation: Optional[Annotation] = None
-        self.selected_annotation: Optional[Annotation] = None
-        self.crop_box: Optional[Tuple[float, float, float, float]] = None
+        self.undo_stack: List[Tuple[Image.Image, List[Annotation]]] = []
+        self.redo_stack: List[Tuple[Image.Image, List[Annotation]]] = []
 
-        self.current_tool = "arrow"
-        self.step_counter = 1
-        self.drag_start = (0.0, 0.0)
-        self.last_drag = (0.0, 0.0)
+        self.active_tool: str = "select"
+        self.selected_index: Optional[int] = None
+        self.current_draft: Optional[Annotation] = None
+        self.crop_rect: Optional[Tuple[float, float, float, float]] = None
+
+        self.drop_shadow: bool = False
+        self.torn_edge: bool = False
+        self.counter_next: int = 1
+        self._syncing_shadow_btn: bool = False
+
+        # Zoom & Pan state
+        self.zoom: float = 1.0
+        self._auto_fit_pending: bool = True
+        self._space_held: bool = False
+        self._pan_start_h: float = 0.0
+        self._pan_start_v: float = 0.0
+
+        # Drag & Shift-lock state
+        self._drag_mode: Optional[str] = None
+        self._drag_handle: Optional[str] = None
+        self._last_img_pt: Tuple[float, float] = (0.0, 0.0)
+        self._drag_snapshot_taken: bool = False
+        self._shift_held: bool = False
+        self._resize_start_bounds: Optional[Tuple[float, float, float, float]] = None
+        self._resize_aspect_ratio: Optional[float] = None
+
+        self.tool_buttons: dict[str, Gtk.ToggleButton] = {}
 
         self.set_default_size(
-            min(1200, self.base_image.width + 140),
-            min(820, self.base_image.height + 150),
+            min(1280, max(900, self.base_image.width + 140)),
+            min(840, max(620, self.base_image.height + 160)),
         )
         self._build_ui()
         self._setup_shortcuts()
+
+    # ------------------------------------------------------------------ UI
+    def _make_rail_icon(self, icon_dir: Path, name: str, fallback: str) -> Gtk.Widget:
+        svg_path = icon_dir / f"{name}.svg"
+        if svg_path.exists():
+            img = Gtk.Image.new_from_file(str(svg_path))
+            img.set_pixel_size(19)
+            return img
+        return Gtk.Image.new_from_icon_name(fallback)
 
     def _build_ui(self) -> None:
         self.toast_overlay = Adw.ToastOverlay()
@@ -68,469 +124,941 @@ class EditorWindow(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
 
+        # Undo / Redo
         undo_btn = Gtk.Button.new_from_icon_name("edit-undo-symbolic")
         undo_btn.set_tooltip_text("Undo (Ctrl+Z)")
-        undo_btn.connect("clicked", lambda *_: self._undo())
+        undo_btn.connect("clicked", lambda *_: self.undo())
         header.pack_start(undo_btn)
 
         redo_btn = Gtk.Button.new_from_icon_name("edit-redo-symbolic")
         redo_btn.set_tooltip_text("Redo (Ctrl+Y)")
-        redo_btn.connect("clicked", lambda *_: self._redo())
+        redo_btn.connect("clicked", lambda *_: self.redo())
         header.pack_start(redo_btn)
 
+        # Color & Stroke Width from saved config
         cfg = load_config()
         rgba = Gdk.RGBA()
         rgba.parse(cfg["default_color"])
         self.color_btn = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog())
         self.color_btn.set_rgba(rgba)
         self.color_btn.set_tooltip_text("Annotation Color")
+        self.color_btn.connect("notify::rgba", self._on_style_changed)
         header.pack_start(self.color_btn)
 
         self.width_spin = Gtk.SpinButton.new_with_range(1, 20, 1)
         self.width_spin.set_value(cfg["default_line_width"])
         self.width_spin.set_tooltip_text("Stroke Width")
+        self.width_spin.connect("value-changed", self._on_style_changed)
         header.pack_start(self.width_spin)
 
-        # Effects & Resize buttons
-        resize_btn = Gtk.Button(label="Resize")
-        resize_btn.set_tooltip_text("Resize Image")
-        resize_btn.connect("clicked", lambda *_: self._prompt_resize())
-        header.pack_start(resize_btn)
+        # Zoom Controls
+        zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        zoom_box.add_css_class("linked")
 
-        shadow_btn = Gtk.Button(label="Shadow")
-        shadow_btn.set_tooltip_text("Add Drop Shadow Border")
-        shadow_btn.connect("clicked", lambda *_: self._apply_drop_shadow())
-        header.pack_start(shadow_btn)
+        zoom_out_btn = Gtk.Button.new_from_icon_name("zoom-out-symbolic")
+        zoom_out_btn.set_tooltip_text("Zoom Out (Ctrl+-)")
+        zoom_out_btn.connect("clicked", lambda *_: self.step_zoom(1 / 1.25))
 
-        torn_btn = Gtk.Button(label="Torn Edge")
-        torn_btn.set_tooltip_text("Add Torn-Edge Border")
-        torn_btn.connect("clicked", lambda *_: self._apply_torn_edge())
-        header.pack_start(torn_btn)
+        self.zoom_fit_btn = Gtk.Button(label="100%")
+        self.zoom_fit_btn.set_tooltip_text("Fit to Window (Ctrl+0)")
+        self.zoom_fit_btn.connect("clicked", lambda *_: self.fit_to_window())
 
-        copy_btn = Gtk.Button(label="Copy")
-        copy_btn.set_icon_name("edit-copy-symbolic")
-        copy_btn.set_tooltip_text("Copy to Clipboard (Ctrl+C)")
-        copy_btn.connect("clicked", lambda *_: self._copy_flattened())
-        header.pack_end(copy_btn)
+        zoom_in_btn = Gtk.Button.new_from_icon_name("zoom-in-symbolic")
+        zoom_in_btn.set_tooltip_text("Zoom In (Ctrl++)")
+        zoom_in_btn.connect("clicked", lambda *_: self.step_zoom(1.25))
 
-        save_btn = Gtk.Button(label="Save As…")
+        zoom_100_btn = Gtk.Button(label="1:1")
+        zoom_100_btn.set_tooltip_text("Actual Size 100% (Ctrl+1)")
+        zoom_100_btn.connect("clicked", lambda *_: self.set_zoom(1.0))
+
+        zoom_box.append(zoom_out_btn)
+        zoom_box.append(self.zoom_fit_btn)
+        zoom_box.append(zoom_in_btn)
+        zoom_box.append(zoom_100_btn)
+        header.pack_start(zoom_box)
+
+        # Save / Copy on right
+        save_as_btn = Gtk.Button.new_from_icon_name("document-save-as-symbolic")
+        save_as_btn.set_tooltip_text("Save As...")
+        save_as_btn.connect("clicked", lambda *_: self.save_as())
+        header.pack_end(save_as_btn)
+
+        save_btn = Gtk.Button.new_from_icon_name("document-save-symbolic")
+        save_btn.set_tooltip_text("Save Directly (Ctrl+S)")
         save_btn.add_css_class("suggested-action")
-        save_btn.set_tooltip_text("Save Image (Ctrl+S)")
-        save_btn.connect("clicked", lambda *_: self._save_as())
+        save_btn.connect("clicked", lambda *_: self.save_direct())
         header.pack_end(save_btn)
+
+        copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        copy_btn.set_tooltip_text("Copy to Clipboard (Ctrl+C)")
+        copy_btn.connect("clicked", lambda *_: self.copy_to_clipboard())
+        header.pack_end(copy_btn)
 
         toolbar_view.add_top_bar(header)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        # Body: Left tool rail + Scrolled Canvas
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
 
-        palette = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=4,
-            margin_top=8,
-            margin_bottom=8,
-            margin_start=6,
-            margin_end=6,
-        )
-        palette.add_css_class("toolbar")
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        rail.set_margin_top(8)
+        rail.set_margin_bottom(8)
+        rail.set_margin_start(6)
+        rail.set_margin_end(6)
 
+        tools = [
+            ("select", "edit-select-symbolic", "Select / Move / Resize (V) — Double-click Text to edit"),
+            ("pan", "input-touchpad-symbolic", "Hand / Pan Canvas (H or hold Space)"),
+            ("pen", "document-edit-symbolic", "Freehand Pen"),
+            ("arrow", "go-top-symbolic", "Arrow (Hold Shift for 45° snap)"),
+            ("line", "list-remove-symbolic", "Line (Hold Shift for 45° snap)"),
+            ("rect", "checkbox-symbolic", "Rectangle (Hold Shift for Square)"),
+            ("ellipse", "radio-symbolic", "Circle / Ellipse (Hold Shift for Circle)"),
+            ("highlight", "format-text-highlight-symbolic", "Highlighter"),
+            ("text", "insert-text-symbolic", "Text (Double-click in Select mode to edit)"),
+            ("counter", "view-list-ordered-symbolic", "Step Counter"),
+            ("pixelate", "view-grid-symbolic", "Pixelate / Obfuscate"),
+            ("crop", "edit-cut-symbolic", "Crop Image"),
+        ]
+
+        icon_dir = Path(__file__).resolve().parent / "tool_icons"
         first_btn: Optional[Gtk.ToggleButton] = None
-        for tool_id, tooltip, icon_name in self.TOOLS:
+        for tool_id, icon_name, tip in tools:
             btn = Gtk.ToggleButton()
-            btn.set_icon_name(icon_name)
-            btn.set_tooltip_text(tooltip)
+            btn.set_child(self._make_rail_icon(icon_dir, tool_id, icon_name))
+            btn.set_tooltip_text(tip)
             if first_btn is None:
                 first_btn = btn
+                btn.set_active(True)
             else:
                 btn.set_group(first_btn)
-            if tool_id == self.current_tool:
-                btn.set_active(True)
             btn.connect("toggled", self._on_tool_toggled, tool_id)
-            palette.append(btn)
+            self.tool_buttons[tool_id] = btn
+            rail.append(btn)
 
-        body.append(palette)
+        # Divider between drawing tools and canvas actions/effects
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.set_margin_top(4)
+        sep.set_margin_bottom(4)
+        rail.append(sep)
+
+        # Paste Image under Crop Image
+        paste_btn = Gtk.Button()
+        paste_btn.set_child(self._make_rail_icon(icon_dir, "paste", "edit-paste-symbolic"))
+        paste_btn.set_tooltip_text("Paste Image from Clipboard (Ctrl+V)")
+        paste_btn.connect("clicked", lambda *_: self.paste_image_from_clipboard())
+        rail.append(paste_btn)
+
+        # Shadow under Paste (per-object if selected, else whole image)
+        self.shadow_btn = Gtk.ToggleButton()
+        self.shadow_btn.set_child(self._make_rail_icon(icon_dir, "shadow", "preferences-desktop-effects-symbolic"))
+        self.shadow_btn.set_tooltip_text("Toggle Drop Shadow (Selected Object or Full Image)")
+        self.shadow_btn.connect("toggled", self._on_shadow_toggled)
+        rail.append(self.shadow_btn)
+
+        # Torn Edge at bottom under Shadow
+        self.torn_btn = Gtk.ToggleButton()
+        self.torn_btn.set_child(self._make_rail_icon(icon_dir, "torn", "edit-cut-symbolic"))
+        self.torn_btn.set_tooltip_text("Toggle Torn-Edge Border on Export")
+        self.torn_btn.connect("toggled", self._on_torn_toggled)
+        rail.append(self.torn_btn)
+
+        body.append(rail)
         body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
 
+        # Scrolled Window + DrawingArea
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.set_hexpand(True)
+        self.scrolled.set_vexpand(True)
+
         self.canvas = Gtk.DrawingArea()
-        self.canvas.set_content_width(self.base_image.width)
-        self.canvas.set_content_height(self.base_image.height)
+        self.canvas.set_halign(Gtk.Align.CENTER)
+        self.canvas.set_valign(Gtk.Align.CENTER)
         self.canvas.set_draw_func(self._on_draw)
+        self._update_canvas_size()
 
-        drag = Gtk.GestureDrag()
-        drag.connect("drag-begin", self._on_drag_begin)
-        drag.connect("drag-update", self._on_drag_update)
-        drag.connect("drag-end", self._on_drag_end)
-        self.canvas.add_controller(drag)
+        self.scrolled.set_child(self.canvas)
+        body.append(self.scrolled)
 
-        click = Gtk.GestureClick()
-        click.connect("pressed", self._on_click)
-        self.canvas.add_controller(click)
+        # Panning Gestures
+        mid_pan = Gtk.GestureDrag()
+        mid_pan.set_button(2)
+        mid_pan.connect("drag-begin", self._on_pan_begin)
+        mid_pan.connect("drag-update", self._on_pan_update)
+        mid_pan.connect("drag-end", self._on_pan_end)
+        self.scrolled.add_controller(mid_pan)
 
-        scrolled = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
-        scrolled.set_child(self.canvas)
-        body.append(scrolled)
+        left_pan = Gtk.GestureDrag()
+        left_pan.set_button(1)
+        left_pan.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        left_pan.connect("drag-begin", self._on_left_pan_begin)
+        left_pan.connect("drag-update", self._on_left_pan_update)
+        left_pan.connect("drag-end", self._on_pan_end)
+        self.scrolled.add_controller(left_pan)
+
+        # Ctrl + Scroll Wheel Zoom
+        scroll_ctrl = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL
+        )
+        scroll_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll_ctrl.connect("scroll", self._on_scroll_zoom)
+        self.scrolled.add_controller(scroll_ctrl)
+
+        # Double-Click to Edit Text Objects
+        dbl_click = Gtk.GestureClick()
+        dbl_click.set_button(1)
+        dbl_click.connect("pressed", self._on_canvas_click)
+        self.canvas.add_controller(dbl_click)
+
+        # Canvas Drawing & Object Manipulation Gesture
+        canvas_drag = Gtk.GestureDrag()
+        canvas_drag.set_button(1)
+        canvas_drag.connect("drag-begin", self._on_canvas_drag_begin)
+        canvas_drag.connect("drag-update", self._on_canvas_drag_update)
+        canvas_drag.connect("drag-end", self._on_canvas_drag_end)
+        self.canvas.add_controller(canvas_drag)
 
         toolbar_view.set_content(body)
         self.toast_overlay.set_child(toolbar_view)
         self.set_content(self.toast_overlay)
 
+        GLib.idle_add(self._initial_auto_fit)
+
     def _setup_shortcuts(self) -> None:
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key_pressed)
+        key_ctrl.connect("key-released", self._on_key_released)
         self.add_controller(key_ctrl)
 
-    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, state) -> bool:
-        # Don't steal keys while typing in a spin button or text box
-        if isinstance(self.get_focus(), Gtk.Editable):
+    # ------------------------------------------------------------ Zoom & Pan
+    def _initial_auto_fit(self) -> bool:
+        if not self._auto_fit_pending:
             return False
+        w = self.scrolled.get_width()
+        h = self.scrolled.get_height()
+        if w > 50 and h > 50:
+            self._auto_fit_pending = False
+            self.fit_to_window()
+            return False
+        return True
 
-        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+    def _update_canvas_size(self) -> None:
+        w = max(1, int(round(self.base_image.width * self.zoom)))
+        h = max(1, int(round(self.base_image.height * self.zoom)))
+        self.canvas.set_content_width(w)
+        self.canvas.set_content_height(h)
+        if hasattr(self, "zoom_fit_btn"):
+            self.zoom_fit_btn.set_label(f"{int(round(self.zoom * 100))}%")
+        self.canvas.queue_draw()
 
-        if ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
-            if shift:
-                self._redo()
-            else:
-                self._undo()
+    def set_zoom(self, new_zoom: float) -> None:
+        self.zoom = max(0.1, min(8.0, new_zoom))
+        self._update_canvas_size()
+
+    def step_zoom(self, factor: float) -> None:
+        self.set_zoom(self.zoom * factor)
+
+    def fit_to_window(self) -> None:
+        vw = max(100, self.scrolled.get_width() - 32)
+        vh = max(100, self.scrolled.get_height() - 32)
+        scale = min(vw / self.base_image.width, vh / self.base_image.height, 1.0)
+        self.set_zoom(scale)
+
+    def _on_scroll_zoom(self, controller, dx: float, dy: float) -> bool:
+        state = controller.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            if dy < 0:
+                self.step_zoom(1.15)
+            elif dy > 0:
+                self.step_zoom(1 / 1.15)
             return True
-        if ctrl and keyval in (Gdk.KEY_y, Gdk.KEY_Y):
-            self._redo()
-            return True
-        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C):
-            self._copy_flattened()
-            return True
-        if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
-            self._save_as()
-            return True
-        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
-            if self.selected_annotation and self.selected_annotation in self.annotations:
-                self.annotations.remove(self.selected_annotation)
-                self.redo_stack.append(self.selected_annotation)
-                self.selected_annotation = None
-                self.canvas.queue_draw()
-                self.toast_overlay.add_toast(Adw.Toast(title="Deleted annotation"))
-                return True
         return False
 
-    def _current_rgba(self):
-        c = self.color_btn.get_rgba()
-        return (c.red, c.green, c.blue, c.alpha)
+    def _on_pan_begin(self, gesture, x: float, y: float) -> None:
+        self._pan_start_h = self.scrolled.get_hadjustment().get_value()
+        self._pan_start_v = self.scrolled.get_vadjustment().get_value()
+        self.scrolled.set_cursor(Gdk.Cursor.new_from_name("grabbing", None))
+
+    def _on_pan_update(self, gesture, offset_x: float, offset_y: float) -> None:
+        self.scrolled.get_hadjustment().set_value(self._pan_start_h - offset_x)
+        self.scrolled.get_vadjustment().set_value(self._pan_start_v - offset_y)
+
+    def _on_pan_end(self, gesture, offset_x: float, offset_y: float) -> None:
+        self._update_cursor()
+
+    def _on_left_pan_begin(self, gesture, x: float, y: float) -> None:
+        if self.active_tool == "pan" or self._space_held:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._on_pan_begin(gesture, x, y)
+        else:
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+
+    def _on_left_pan_update(self, gesture, offset_x: float, offset_y: float) -> None:
+        if self.active_tool == "pan" or self._space_held:
+            self._on_pan_update(gesture, offset_x, offset_y)
+
+    def _update_cursor(self) -> None:
+        if self.active_tool == "pan" or self._space_held:
+            self.scrolled.set_cursor(Gdk.Cursor.new_from_name("grab", None))
+        elif self.active_tool == "select":
+            self.scrolled.set_cursor(Gdk.Cursor.new_from_name("default", None))
+        else:
+            self.scrolled.set_cursor(Gdk.Cursor.new_from_name("crosshair", None))
+
+    # --------------------------------------------------------- Tool & Style
+    def _sync_shadow_button(self) -> None:
+        if not hasattr(self, "shadow_btn"):
+            return
+        self._syncing_shadow_btn = True
+        if self.selected_index is not None and 0 <= self.selected_index < len(
+            self.annotations
+        ):
+            self.shadow_btn.set_active(self.annotations[self.selected_index].has_shadow)
+        else:
+            self.shadow_btn.set_active(self.drop_shadow)
+        self._syncing_shadow_btn = False
 
     def _on_tool_toggled(self, btn: Gtk.ToggleButton, tool_id: str) -> None:
         if btn.get_active():
-            self.current_tool = tool_id
+            self.active_tool = tool_id
             if tool_id != "select":
-                self.selected_annotation = None
-                self.canvas.queue_draw()
+                self.selected_index = None
+                self._sync_shadow_button()
+            self._update_cursor()
+            self.canvas.queue_draw()
 
-    def _refresh_base_surface(self) -> None:
-        self.base_surface = pil_to_cairo_surface(self.base_image)
-        self.canvas.set_content_width(self.base_image.width)
-        self.canvas.set_content_height(self.base_image.height)
-        self.canvas.queue_draw()
+    def _select_tool(self, tool_id: str) -> None:
+        btn = self.tool_buttons.get(tool_id)
+        if btn:
+            btn.set_active(True)
 
-    def _on_draw(self, _area, cr: cairo.Context, _w: int, _h: int) -> None:
-        cr.set_source_surface(self.base_surface, 0, 0)
-        cr.paint()
+    def _current_color(self) -> Tuple[float, float, float, float]:
+        c = self.color_btn.get_rgba()
+        return (c.red, c.green, c.blue, c.alpha)
+
+    def _current_width(self) -> float:
+        return float(self.width_spin.get_value())
+
+    def _on_style_changed(self, *_) -> None:
+        if self.selected_index is not None and 0 <= self.selected_index < len(
+            self.annotations
+        ):
+            ann = self.annotations[self.selected_index]
+            ann.color = self._current_color()
+            ann.width = self._current_width()
+            self.canvas.queue_draw()
+
+    def _on_shadow_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._syncing_shadow_btn:
+            return
+        active = btn.get_active()
+        if self.selected_index is not None and 0 <= self.selected_index < len(
+            self.annotations
+        ):
+            self._push_undo()
+            self.annotations[self.selected_index].has_shadow = active
+            self.canvas.queue_draw()
+            self._toast(f"Object shadow {'enabled' if active else 'disabled'}")
+        else:
+            self.drop_shadow = active
+            self._toast(f"Image drop shadow {'enabled' if active else 'disabled'}")
+
+    def _on_torn_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self.torn_edge = btn.get_active()
+        self._toast(f"Torn edge {'enabled' if self.torn_edge else 'disabled'}")
+
+    # ------------------------------------------------------------ Undo/Redo
+    def _push_undo(self) -> None:
+        self.undo_stack.append(
+            (self.base_image.copy(), copy.deepcopy(self.annotations))
+        )
+        if len(self.undo_stack) > 40:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def undo(self) -> None:
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(
+            (self.base_image.copy(), copy.deepcopy(self.annotations))
+        )
+        self.base_image, self.annotations = self.undo_stack.pop()
+        self._base_surface = pil_to_cairo_surface(self.base_image)
+        self.selected_index = None
+        self._sync_shadow_button()
+        self._update_canvas_size()
+
+    def redo(self) -> None:
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(
+            (self.base_image.copy(), copy.deepcopy(self.annotations))
+        )
+        self.base_image, self.annotations = self.redo_stack.pop()
+        self._base_surface = pil_to_cairo_surface(self.base_image)
+        self.selected_index = None
+        self._sync_shadow_button()
+        self._update_canvas_size()
+
+    # ----------------------------------------------------------- Coordinates
+    def _to_img(self, cx: float, cy: float) -> Tuple[float, float]:
+        return (cx / self.zoom, cy / self.zoom)
+
+    def _hit_handle(self, ix: float, iy: float) -> Optional[str]:
+        if self.selected_index is None or self.selected_index >= len(self.annotations):
+            return None
+        ann = self.annotations[self.selected_index]
+        tol = 9.0 / self.zoom
+        for handle_id, hx, hy in ann.get_handles():
+            if abs(ix - hx) <= tol and abs(iy - hy) <= tol:
+                return handle_id
+        return None
+
+    # ------------------------------------------------------- Canvas Drawing
+    def _on_draw(self, area, ctx: cairo.Context, width: int, height: int) -> None:
+        ctx.save()
+        ctx.scale(self.zoom, self.zoom)
+
+        ctx.set_source_surface(self._base_surface, 0, 0)
+        ctx.paint()
 
         for ann in self.annotations:
-            ann.draw(cr, self.base_image)
-        if self.active_annotation:
-            self.active_annotation.draw(cr, self.base_image)
+            ann.draw(ctx, self.base_image)
 
-        # Highlight selected annotation
-        if self.selected_annotation and self.selected_annotation in self.annotations:
-            x1, y1, x2, y2 = self.selected_annotation.bounds()
-            cr.save()
-            cr.set_source_rgba(0.75, 0.55, 1.0, 0.95)
-            cr.set_line_width(1.5)
-            cr.set_dash([5.0, 4.0])
-            cr.rectangle(x1 - 5, y1 - 5, (x2 - x1) + 10, (y2 - y1) + 10)
-            cr.stroke()
-            cr.restore()
+        if self.current_draft is not None:
+            self.current_draft.draw(ctx, self.base_image)
 
-        # Draw live crop preview box
-        if self.crop_box:
-            cx1, cy1, cx2, cy2 = self.crop_box
-            rx, ry = min(cx1, cx2), min(cy1, cy2)
-            rw, rh = abs(cx2 - cx1), abs(cy2 - cy1)
-            cr.save()
-            cr.set_source_rgba(0.08, 0.05, 0.14, 0.45)
-            cr.rectangle(0, 0, self.base_image.width, ry)
-            cr.rectangle(0, ry + rh, self.base_image.width, self.base_image.height - (ry + rh))
-            cr.rectangle(0, ry, rx, rh)
-            cr.rectangle(rx + rw, ry, self.base_image.width - (rx + rw), rh)
-            cr.fill()
-            cr.set_source_rgba(0.75, 0.55, 1.0, 1.0)
-            cr.set_line_width(2.0)
-            cr.set_dash([6.0, 4.0])
-            cr.rectangle(rx, ry, rw, rh)
-            cr.stroke()
-            cr.restore()
+        if self.crop_rect is not None:
+            x1, y1, x2, y2 = self.crop_rect
+            rx, ry = min(x1, x2), min(y1, y2)
+            rw, rh = abs(x2 - x1), abs(y2 - y1)
+            ctx.save()
+            ctx.set_source_rgba(0.61, 0.36, 0.90, 0.2)
+            ctx.rectangle(rx, ry, rw, rh)
+            ctx.fill()
+            ctx.set_source_rgba(0.85, 0.70, 1.0, 1.0)
+            ctx.set_line_width(2.0 / self.zoom)
+            ctx.set_dash([6.0 / self.zoom, 4.0 / self.zoom])
+            ctx.rectangle(rx, ry, rw, rh)
+            ctx.stroke()
+            ctx.restore()
 
-    def _on_click(self, _gesture, _n_press: int, x: float, y: float) -> None:
-        if self.current_tool == "counter":
-            ann = CounterAnnotation(
-                x1=x, y1=y, x2=x, y2=y,
-                color=self._current_rgba(),
-                number=self.step_counter,
-            )
-            self.step_counter += 1
-            self._commit(ann)
-        elif self.current_tool == "text":
-            self._prompt_text_annotation(x, y)
+        if self.selected_index is not None and 0 <= self.selected_index < len(
+            self.annotations
+        ):
+            ann = self.annotations[self.selected_index]
+            if not isinstance(ann, LineAnnotation):
+                bx1, by1, bx2, by2 = ann.get_bounds()
+                ctx.save()
+                ctx.set_source_rgba(0.75, 0.52, 1.0, 0.95)
+                ctx.set_line_width(1.5 / self.zoom)
+                ctx.set_dash([5.0 / self.zoom, 4.0 / self.zoom])
+                ctx.rectangle(bx1, by1, bx2 - bx1, by2 - by1)
+                ctx.stroke()
+                ctx.restore()
 
-    def _prompt_text_annotation(self, x: float, y: float) -> None:
-        dialog = Adw.AlertDialog(heading="Add Text Annotation")
-        entry = Gtk.Entry(placeholder_text="Type annotation text…")
-        dialog.set_extra_child(entry)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("add", "Add")
-        dialog.set_default_response("add")
-        dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+            hs = 5.5 / self.zoom
+            for _, hx, hy in ann.get_handles():
+                ctx.save()
+                ctx.rectangle(hx - hs, hy - hs, hs * 2, hs * 2)
+                ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                ctx.fill_preserve()
+                ctx.set_source_rgba(0.55, 0.25, 0.90, 1.0)
+                ctx.set_line_width(1.8 / self.zoom)
+                ctx.stroke()
+                ctx.restore()
 
-        def on_response(dlg, res):
-            if dlg.choose_finish(res) == "add":
-                txt = entry.get_text().strip()
-                if txt:
-                    self._commit(
-                        TextAnnotation(
-                            x1=x, y1=y, x2=x, y2=y,
-                            color=self._current_rgba(),
-                            text=txt,
-                        )
-                    )
+        ctx.restore()
 
-        dialog.choose(self, None, on_response)
+    # ---------------------------------------------------- Canvas Interaction
+    def _on_canvas_click(self, gesture, n_press: int, x: float, y: float) -> None:
+        if n_press == 2 and self.active_tool == "select" and not self._space_held:
+            ix, iy = self._to_img(x, y)
+            tol = 8.0 / self.zoom
+            for idx in range(len(self.annotations) - 1, -1, -1):
+                ann = self.annotations[idx]
+                if isinstance(ann, TextAnnotation) and ann.hit_test(ix, iy, tol=tol):
+                    self.selected_index = idx
+                    self._drag_mode = None
+                    self._sync_shadow_button()
+                    self.canvas.queue_draw()
+                    self._prompt_text(ann.x, ann.y, existing=ann)
+                    return
 
-    def _on_drag_begin(self, _gesture, x: float, y: float) -> None:
-        self.drag_start = (x, y)
-        self.last_drag = (x, y)
+    def _on_canvas_drag_begin(self, gesture, start_x: float, start_y: float) -> None:
+        if self.active_tool == "pan" or self._space_held:
+            return
 
-        if self.current_tool == "select":
-            self.selected_annotation = None
-            for ann in reversed(self.annotations):
-                if ann.hit_test(x, y):
-                    self.selected_annotation = ann
+        ix, iy = self._to_img(start_x, start_y)
+        self._last_img_pt = (ix, iy)
+        self._drag_mode = None
+        self._drag_handle = None
+        self._drag_snapshot_taken = False
+
+        if self.active_tool == "select":
+            handle = self._hit_handle(ix, iy)
+            if handle is not None:
+                self._drag_mode = "resize"
+                self._drag_handle = handle
+                ann = self.annotations[self.selected_index]
+                self._resize_start_bounds = ann.get_bounds()
+                if (
+                    isinstance(ann, ImageAnnotation)
+                    and ann.image is not None
+                    and ann.image.height > 0
+                ):
+                    self._resize_aspect_ratio = ann.image.width / ann.image.height
+                else:
+                    bx1, by1, bx2, by2 = self._resize_start_bounds
+                    self._resize_aspect_ratio = max(1.0, bx2 - bx1) / max(1.0, by2 - by1)
+                return
+
+            tol = 8.0 / self.zoom
+            hit_idx = None
+            for idx in range(len(self.annotations) - 1, -1, -1):
+                if self.annotations[idx].hit_test(ix, iy, tol=tol):
+                    hit_idx = idx
                     break
+
+            self.selected_index = hit_idx
+            self._sync_shadow_button()
+            if hit_idx is not None:
+                self._drag_mode = "move"
             self.canvas.queue_draw()
             return
 
-        if self.current_tool == "crop":
-            self.crop_box = (x, y, x, y)
-            self.canvas.queue_draw()
+        color = self._current_color()
+        width = self._current_width()
+
+        if self.active_tool == "text":
+            self._prompt_text(ix, iy)
             return
 
-        if self.current_tool in ("counter", "text"):
-            return
-
-        color = self._current_rgba()
-        lw = self.width_spin.get_value()
-
-        if self.current_tool == "freehand":
-            self.active_annotation = FreehandAnnotation(
-                x1=x, y1=y, x2=x, y2=y, color=color, line_width=lw, points=[(x, y)]
+        if self.active_tool == "counter":
+            self._push_undo()
+            ann = CounterAnnotation(
+                color=color, width=width, x=ix, y=iy, number=self.counter_next
             )
+            self.counter_next += 1
+            self.annotations.append(ann)
+            self.selected_index = len(self.annotations) - 1
+            self._sync_shadow_button()
+            self.canvas.queue_draw()
             return
 
-        tool_map = {
-            "rect": RectAnnotation,
-            "ellipse": EllipseAnnotation,
-            "arrow": ArrowAnnotation,
-            "line": LineAnnotation,
-            "highlight": HighlightAnnotation,
-            "obfuscate": ObfuscateAnnotation,
-        }
-        cls = tool_map.get(self.current_tool)
-        if cls:
-            self.active_annotation = cls(x1=x, y1=y, x2=x, y2=y, color=color, line_width=lw)
+        if self.active_tool == "crop":
+            self._drag_mode = "crop"
+            self.crop_rect = (ix, iy, ix, iy)
+            return
 
-    def _on_drag_update(self, _gesture, offset_x: float, offset_y: float) -> None:
-        cur_x = self.drag_start[0] + offset_x
-        cur_y = self.drag_start[1] + offset_y
+        self._drag_mode = "draw"
+        if self.active_tool == "rect":
+            self.current_draft = RectAnnotation(
+                color=color, width=width, x1=ix, y1=iy, x2=ix, y2=iy
+            )
+        elif self.active_tool == "ellipse":
+            self.current_draft = EllipseAnnotation(
+                color=color, width=width, x1=ix, y1=iy, x2=ix, y2=iy
+            )
+        elif self.active_tool == "line":
+            self.current_draft = LineAnnotation(
+                color=color, width=width, x1=ix, y1=iy, x2=ix, y2=iy
+            )
+        elif self.active_tool == "arrow":
+            self.current_draft = ArrowAnnotation(
+                color=color, width=width, x1=ix, y1=iy, x2=ix, y2=iy
+            )
+        elif self.active_tool == "pen":
+            self.current_draft = FreehandAnnotation(
+                color=color, width=width, points=[(ix, iy)], is_highlighter=False
+            )
+        elif self.active_tool == "highlight":
+            self.current_draft = FreehandAnnotation(
+                color=color, width=width, points=[(ix, iy)], is_highlighter=True
+            )
+        elif self.active_tool == "pixelate":
+            self.current_draft = PixelateAnnotation(
+                color=color, width=width, x1=ix, y1=iy, x2=ix, y2=iy
+            )
 
-        if self.current_tool == "select" and self.selected_annotation:
-            dx = cur_x - self.last_drag[0]
-            dy = cur_y - self.last_drag[1]
-            self.selected_annotation.translate(dx, dy)
-            self.last_drag = (cur_x, cur_y)
-            self.canvas.queue_draw()
-        elif self.current_tool == "crop" and self.crop_box:
-            self.crop_box = (self.drag_start[0], self.drag_start[1], cur_x, cur_y)
-            self.canvas.queue_draw()
-        elif isinstance(self.active_annotation, FreehandAnnotation):
-            self.active_annotation.points.append((cur_x, cur_y))
-            self.active_annotation.x2 = cur_x
-            self.active_annotation.y2 = cur_y
-            self.canvas.queue_draw()
-        elif self.active_annotation:
-            self.active_annotation.x2 = cur_x
-            self.active_annotation.y2 = cur_y
-            self.canvas.queue_draw()
+    def _on_canvas_drag_update(self, gesture, offset_x: float, offset_y: float) -> None:
+        ok, sx, sy = gesture.get_start_point()
+        if not ok or self._drag_mode is None:
+            return
+        ix, iy = self._to_img(sx + offset_x, sy + offset_y)
+        shift = self._shift_held or bool(
+            gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK
+        )
 
-    def _on_drag_end(self, _gesture, _ox: float, _oy: float) -> None:
-        if self.current_tool == "crop" and self.crop_box:
-            cx1, cy1, cx2, cy2 = self.crop_box
-            self.crop_box = None
-            x1 = max(0, int(min(cx1, cx2)))
-            y1 = max(0, int(min(cy1, cy2)))
-            x2 = min(self.base_image.width, int(max(cx1, cx2)))
-            y2 = min(self.base_image.height, int(max(cy1, cy2)))
-            if (x2 - x1) >= 10 and (y2 - y1) >= 10:
-                self.base_image = self.base_image.crop((x1, y1, x2, y2))
-                for ann in self.annotations:
-                    ann.translate(-x1, -y1)
-                self._refresh_base_surface()
-                self.toast_overlay.add_toast(
-                    Adw.Toast(title=f"Cropped to {x2 - x1} × {y2 - y1}")
+        if self._drag_mode == "move" and self.selected_index is not None:
+            if not self._drag_snapshot_taken:
+                self._push_undo()
+                self._drag_snapshot_taken = True
+            dx = ix - self._last_img_pt[0]
+            dy = iy - self._last_img_pt[1]
+            self.annotations[self.selected_index].move(dx, dy)
+            self._last_img_pt = (ix, iy)
+            self.canvas.queue_draw()
+            return
+
+        if (
+            self._drag_mode == "resize"
+            and self.selected_index is not None
+            and self._drag_handle is not None
+        ):
+            if not self._drag_snapshot_taken:
+                self._push_undo()
+                self._drag_snapshot_taken = True
+            ann = self.annotations[self.selected_index]
+            if (
+                shift
+                and isinstance(ann, BoxAnnotation)
+                and self._resize_start_bounds is not None
+                and self._resize_aspect_ratio is not None
+            ):
+                ann.resize_handle_locked(
+                    self._drag_handle,
+                    ix,
+                    iy,
+                    self._resize_start_bounds,
+                    self._resize_aspect_ratio,
                 )
             else:
-                self.canvas.queue_draw()
+                ann.resize_handle(self._drag_handle, ix, iy)
+            self.canvas.queue_draw()
             return
 
-        if self.active_annotation:
-            self._commit(self.active_annotation)
-            self.active_annotation = None
+        if self._drag_mode == "crop" and self.crop_rect is not None:
+            x1, y1, _, _ = self.crop_rect
+            self.crop_rect = (x1, y1, ix, iy)
+            self.canvas.queue_draw()
+            return
 
-    def _prompt_resize(self) -> None:
-        dialog = Adw.AlertDialog(heading="Resize Image")
-        grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        if self._drag_mode == "draw" and self.current_draft is not None:
+            if isinstance(self.current_draft, FreehandAnnotation):
+                self.current_draft.points.append((ix, iy))
+            elif shift and isinstance(self.current_draft, (RectAnnotation, EllipseAnnotation)):
+                dx = ix - self.current_draft.x1
+                dy = iy - self.current_draft.y1
+                side = max(abs(dx), abs(dy))
+                self.current_draft.x2 = self.current_draft.x1 + math.copysign(side, dx or 1.0)
+                self.current_draft.y2 = self.current_draft.y1 + math.copysign(side, dy or 1.0)
+            elif shift and isinstance(self.current_draft, LineAnnotation):
+                dx = ix - self.current_draft.x1
+                dy = iy - self.current_draft.y1
+                dist = math.hypot(dx, dy)
+                angle = round(math.atan2(dy, dx) / (math.pi / 4.0)) * (math.pi / 4.0)
+                self.current_draft.x2 = self.current_draft.x1 + dist * math.cos(angle)
+                self.current_draft.y2 = self.current_draft.y1 + dist * math.sin(angle)
+            elif hasattr(self.current_draft, "x2"):
+                self.current_draft.x2 = ix
+                self.current_draft.y2 = iy
+            self.canvas.queue_draw()
 
-        w_spin = Gtk.SpinButton.new_with_range(16, 8000, 10)
-        w_spin.set_value(self.base_image.width)
-        h_spin = Gtk.SpinButton.new_with_range(16, 8000, 10)
-        h_spin.set_value(self.base_image.height)
+    def _on_canvas_drag_end(self, gesture, offset_x: float, offset_y: float) -> None:
+        if self._drag_mode == "crop" and self.crop_rect is not None:
+            x1, y1, x2, y2 = self.crop_rect
+            self.crop_rect = None
+            ix1 = max(0, int(round(min(x1, x2))))
+            iy1 = max(0, int(round(min(y1, y2))))
+            ix2 = min(self.base_image.width, int(round(max(x1, x2))))
+            iy2 = min(self.base_image.height, int(round(max(y1, y2))))
+            if (ix2 - ix1) >= 10 and (iy2 - iy1) >= 10:
+                self._push_undo()
+                self.base_image = self.base_image.crop((ix1, iy1, ix2, iy2))
+                for ann in self.annotations:
+                    ann.move(-ix1, -iy1)
+                self._base_surface = pil_to_cairo_surface(self.base_image)
+                self._update_canvas_size()
+                self._toast(f"Cropped to {self.base_image.width}×{self.base_image.height}")
+            else:
+                self.canvas.queue_draw()
 
-        grid.attach(Gtk.Label(label="Width (px):", xalign=0), 0, 0, 1, 1)
-        grid.attach(w_spin, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label="Height (px):", xalign=0), 0, 1, 1, 1)
-        grid.attach(h_spin, 1, 1, 1, 1)
+        elif self._drag_mode == "draw" and self.current_draft is not None:
+            x1, y1, x2, y2 = self.current_draft.get_bounds()
+            if (x2 - x1) >= 2 or (y2 - y1) >= 2:
+                self._push_undo()
+                self.annotations.append(self.current_draft)
+                self.selected_index = len(self.annotations) - 1
+                self._sync_shadow_button()
+            self.current_draft = None
+            self.canvas.queue_draw()
 
-        dialog.set_extra_child(grid)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("apply", "Resize")
-        dialog.set_default_response("apply")
-        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        self._drag_mode = None
+        self._drag_handle = None
+        self._drag_snapshot_taken = False
 
-        def on_response(dlg, res):
-            if dlg.choose_finish(res) == "apply":
-                new_w = int(w_spin.get_value())
-                new_h = int(h_spin.get_value())
-                if new_w > 0 and new_h > 0:
-                    sx = new_w / self.base_image.width
-                    sy = new_h / self.base_image.height
-                    self.base_image = self.base_image.resize(
-                        (new_w, new_h), Image.Resampling.LANCZOS
-                    )
-                    for ann in self.annotations:
-                        ann.scale(sx, sy)
-                    self._refresh_base_surface()
-                    self.toast_overlay.add_toast(
-                        Adw.Toast(title=f"Resized to {new_w} × {new_h}")
-                    )
-
-        dialog.choose(self, None, on_response)
-
-    def _apply_drop_shadow(self) -> None:
-        pad = 24
-        offset_x, offset_y = 6, 8
-        w, h = self.base_image.size
-        canvas = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
-
-        shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(shadow)
-        draw.rectangle(
-            [pad + offset_x, pad + offset_y, pad + offset_x + w, pad + offset_y + h],
-            fill=(15, 10, 30, 150),
+    # ----------------------------------------------------------- Text Prompt
+    def _prompt_text(
+        self, ix: float, iy: float, existing: Optional[TextAnnotation] = None
+    ) -> None:
+        win = Gtk.Window(
+            transient_for=self,
+            modal=True,
+            title="Edit Text" if existing else "Add Text",
         )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(10))
+        win.set_default_size(390, 155)
 
-        canvas = Image.alpha_composite(canvas, shadow)
-        canvas.paste(self.base_image, (pad, pad), self.base_image)
-        self.base_image = canvas
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(14)
+        box.set_margin_bottom(14)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
-        for ann in self.annotations:
-            ann.translate(pad, pad)
-        self._refresh_base_surface()
-        self.toast_overlay.add_toast(Adw.Toast(title="Added drop shadow"))
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Type annotation text and press Enter...")
+        if existing:
+            entry.set_text(existing.text)
+            entry.set_position(-1)
+        box.append(entry)
 
-    def _apply_torn_edge(self) -> None:
-        w, h = self.base_image.size
-        tooth = 10
-        depth = 7
+        # Formatting row: Font Size + Bold / Italic / Underline / Strike
+        fmt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        fmt_row.set_valign(Gtk.Align.CENTER)
 
-        mask = Image.new("L", (w, h), 0)
-        draw = ImageDraw.Draw(mask)
-        pts = [(0, 0), (w, 0)]
+        size_lbl = Gtk.Label(label="Size:")
+        size_spin = Gtk.SpinButton.new_with_range(8, 200, 2)
+        size_spin.set_value(
+            existing.font_size if existing else max(20.0, self._current_width() * 7.0)
+        )
+        fmt_row.append(size_lbl)
+        fmt_row.append(size_spin)
 
-        # Jagged right edge
-        y = 0
-        while y < h:
-            pts.append((w - random.randint(0, depth), y))
-            y += tooth
-        pts.append((w - random.randint(0, depth), h))
+        style_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        style_box.add_css_class("linked")
+        style_box.set_hexpand(True)
+        style_box.set_halign(Gtk.Align.END)
 
-        # Jagged bottom edge
-        x = w
-        while x > 0:
-            pts.append((x, h - random.randint(0, depth)))
-            x -= tooth
-        pts.append((0, h - random.randint(0, depth)))
+        def _make_style_toggle(markup: str, tip: str, active: bool) -> Gtk.ToggleButton:
+            b = Gtk.ToggleButton()
+            lbl = Gtk.Label()
+            lbl.set_markup(markup)
+            b.set_child(lbl)
+            b.set_tooltip_text(tip)
+            b.set_active(active)
+            return b
 
-        draw.polygon(pts, fill=255)
-        torn = self.base_image.copy()
-        torn.putalpha(mask)
-        self.base_image = torn
-        self._apply_drop_shadow()
-        self.toast_overlay.add_toast(Adw.Toast(title="Added torn-edge border"))
+        bold_btn = _make_style_toggle("<b>B</b>", "Bold", existing.bold if existing else True)
+        italic_btn = _make_style_toggle("<i>I</i>", "Italic", existing.italic if existing else False)
+        under_btn = _make_style_toggle("<u>U</u>", "Underline", existing.underline if existing else False)
+        strike_btn = _make_style_toggle("<s>S</s>", "Strikethrough", existing.strikethrough if existing else False)
 
-    def _commit(self, ann: Annotation) -> None:
+        for b in (bold_btn, italic_btn, under_btn, strike_btn):
+            style_box.append(b)
+        fmt_row.append(style_box)
+        box.append(fmt_row)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.connect("clicked", lambda *_: win.close())
+        ok_btn = Gtk.Button(label="Save" if existing else "Add")
+        ok_btn.add_css_class("suggested-action")
+
+        def commit(*_):
+            txt = entry.get_text().strip()
+            if txt:
+                self._push_undo()
+                if existing is not None:
+                    existing.text = txt
+                    existing.font_size = float(size_spin.get_value())
+                    existing.bold = bold_btn.get_active()
+                    existing.italic = italic_btn.get_active()
+                    existing.underline = under_btn.get_active()
+                    existing.strikethrough = strike_btn.get_active()
+                else:
+                    ann = TextAnnotation(
+                        color=self._current_color(),
+                        width=self._current_width(),
+                        x=ix,
+                        y=iy,
+                        text=txt,
+                        font_size=float(size_spin.get_value()),
+                        bold=bold_btn.get_active(),
+                        italic=italic_btn.get_active(),
+                        underline=under_btn.get_active(),
+                        strikethrough=strike_btn.get_active(),
+                    )
+                    self.annotations.append(ann)
+                    self.selected_index = len(self.annotations) - 1
+                    self._sync_shadow_button()
+                self.canvas.queue_draw()
+            win.close()
+
+        ok_btn.connect("clicked", commit)
+        entry.connect("activate", commit)
+
+        btn_row.append(cancel_btn)
+        btn_row.append(ok_btn)
+        box.append(btn_row)
+        win.set_child(box)
+        win.present()
+
+    # ---------------------------------------------------- Paste Image (Ctrl+V)
+    def paste_image_from_clipboard(self) -> None:
+        pasted: Optional[Image.Image] = None
+        for mime in ("image/png", "image/jpeg", "image/bmp", "image/webp"):
+            try:
+                res = subprocess.run(
+                    ["wl-paste", "--no-newline", "--type", mime],
+                    capture_output=True,
+                    timeout=2,
+                )
+                if res.returncode == 0 and res.stdout:
+                    pasted = Image.open(io.BytesIO(res.stdout)).convert("RGBA")
+                    break
+            except Exception:
+                continue
+
+        if pasted is None:
+            self._toast("No image found in clipboard")
+            return
+
+        hadj = self.scrolled.get_hadjustment()
+        vadj = self.scrolled.get_vadjustment()
+        cx = (hadj.get_value() + hadj.get_page_size() / 2.0) / self.zoom
+        cy = (vadj.get_value() + vadj.get_page_size() / 2.0) / self.zoom
+        cx = max(0.0, min(float(self.base_image.width), cx))
+        cy = max(0.0, min(float(self.base_image.height), cy))
+
+        pw, ph = float(pasted.width), float(pasted.height)
+        max_w = self.base_image.width * 0.8
+        max_h = self.base_image.height * 0.8
+        if pw > max_w or ph > max_h:
+            scale = min(max_w / pw, max_h / ph)
+            pw *= scale
+            ph *= scale
+
+        self._push_undo()
+        ann = ImageAnnotation(
+            x1=cx - pw / 2.0,
+            y1=cy - ph / 2.0,
+            x2=cx + pw / 2.0,
+            y2=cy + ph / 2.0,
+            image=pasted,
+        )
         self.annotations.append(ann)
-        self.redo_stack.clear()
+        self._select_tool("select")
+        self.selected_index = len(self.annotations) - 1
+        self._sync_shadow_button()
         self.canvas.queue_draw()
+        self._toast("Pasted image — hold Shift while resizing to lock aspect ratio")
 
-    def _undo(self) -> None:
-        if self.annotations:
-            self.redo_stack.append(self.annotations.pop())
-            self.canvas.queue_draw()
+    # ------------------------------------------------------------- Keyboard
+    def _on_key_pressed(self, ctrl, keyval: int, keycode: int, state) -> bool:
+        ctrl_mod = bool(state & Gdk.ModifierType.CONTROL_MASK)
 
-    def _redo(self) -> None:
-        if self.redo_stack:
-            self.annotations.append(self.redo_stack.pop())
-            self.canvas.queue_draw()
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._shift_held = True
+            return False
 
-    def _render_flattened_png(self) -> bytes:
-        surface = cairo.ImageSurface(
-            cairo.FORMAT_ARGB32, self.base_image.width, self.base_image.height
+        if keyval == Gdk.KEY_space and not ctrl_mod:
+            if not self._space_held:
+                self._space_held = True
+                self._update_cursor()
+            return True
+
+        if ctrl_mod:
+            if keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+                self.undo()
+                return True
+            if keyval in (Gdk.KEY_y, Gdk.KEY_Y):
+                self.redo()
+                return True
+            if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+                self.copy_to_clipboard()
+                return True
+            if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                self.save_direct()
+                return True
+            if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                self.paste_image_from_clipboard()
+                return True
+            if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                self.step_zoom(1.25)
+                return True
+            if keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                self.step_zoom(1 / 1.25)
+                return True
+            if keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                self.fit_to_window()
+                return True
+            if keyval in (Gdk.KEY_1, Gdk.KEY_KP_1):
+                self.set_zoom(1.0)
+                return True
+            return False
+
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+            if self.selected_index is not None and 0 <= self.selected_index < len(
+                self.annotations
+            ):
+                self._push_undo()
+                self.annotations.pop(self.selected_index)
+                self.selected_index = None
+                self._sync_shadow_button()
+                self.canvas.queue_draw()
+                return True
+
+        if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            self._select_tool("select")
+            return True
+        if keyval in (Gdk.KEY_h, Gdk.KEY_H):
+            self._select_tool("pan")
+            return True
+
+        return False
+
+    def _on_key_released(self, ctrl, keyval: int, keycode: int, state) -> None:
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._shift_held = False
+        if keyval == Gdk.KEY_space:
+            self._space_held = False
+            self._update_cursor()
+
+    # --------------------------------------------------------- Export / Save
+    def _export_image(self) -> Image.Image:
+        return render_composite(
+            self.base_image,
+            self.annotations,
+            drop_shadow=self.drop_shadow,
+            torn_edge=self.torn_edge,
         )
-        cr = cairo.Context(surface)
-        cr.set_source_surface(self.base_surface, 0, 0)
-        cr.paint()
-        for ann in self.annotations:
-            ann.draw(cr, self.base_image)
+
+    def copy_to_clipboard(self) -> None:
+        img = self._export_image()
         buf = io.BytesIO()
-        surface.write_to_png(buf)
-        return buf.getvalue()
+        img.save(buf, format="PNG")
+        try:
+            subprocess.run(
+                ["wl-copy", "--type", "image/png"],
+                input=buf.getvalue(),
+                check=True,
+                timeout=3,
+            )
+            self._toast("Copied full-resolution image to clipboard")
+        except Exception as exc:
+            self._toast(f"Copy failed: {exc}")
 
-    def _copy_flattened(self) -> None:
-        png_bytes = self._render_flattened_png()
-        copy_bytes_to_clipboard(png_bytes)
-        self.toast_overlay.add_toast(Adw.Toast(title="Copied to clipboard!"))
+    def save_direct(self) -> None:
+        path = get_save_path()
+        self._export_image().save(path, format="PNG")
+        self._toast(f"Saved to {path.name}")
 
-    def _save_as(self) -> None:
-        dialog = Gtk.FileDialog(title="Save Annotated Screenshot")
-        dialog.set_initial_name(default_save_path().name)
-        dialog.save(self, None, self._on_save_done)
+    def save_as(self) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_initial_name(get_save_path().name)
+        dialog.save(self, None, self._on_save_as_done)
 
-    def _on_save_done(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+    def _on_save_as_done(self, dialog, result) -> None:
         try:
             gfile = dialog.save_finish(result)
             if gfile:
-                out_path = Path(gfile.get_path())
-                png_bytes = self._render_flattened_png()
-                if out_path.suffix.lower() in (".jpg", ".jpeg"):
-                    Image.open(io.BytesIO(png_bytes)).convert("RGB").save(out_path, "JPEG", quality=92)
-                else:
-                    out_path.write_bytes(png_bytes)
-                self.toast_overlay.add_toast(Adw.Toast(title=f"Saved {out_path.name}"))
+                path = gfile.get_path()
+                if path:
+                    self._export_image().save(path, format="PNG")
+                    self._toast(f"Saved to {path}")
         except GLib.Error:
             pass
+
+    def _toast(self, message: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(message))

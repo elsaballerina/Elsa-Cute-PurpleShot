@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from gi.repository import Adw, Gdk, GLib, Gtk
 
-APP_NAME = "🌸 Elsa-Cute-PurpleShot v1.0 ✨"
+APP_NAME = "🌸 Elsa-Cute-PurpleShot v1.1 ✨"
 CONFIG_DIR = Path.home() / ".config" / "elsa-cute-purpleshot"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
